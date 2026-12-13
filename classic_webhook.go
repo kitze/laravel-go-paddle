@@ -346,56 +346,15 @@ func ProcessClassicWebhookRequest(
 		return 0, nil, ErrWebhookUnconfigured
 	}
 
-	alertID := fields.AlertID()
-	completed := false
-	if dedup != nil && alertID != "" {
-		dedupKey := fmt.Sprintf("paddle:classic:%s:%s", env, alertID)
-		inflightKey := dedupKey + ":inflight"
-		dedupTTL := cfg.DedupTTL()
-
-		releaseKey := func(key string) {
-			baseCtx := ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
-			}
-			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
-			defer cancel()
-			_ = dedup.Release(relCtx, key)
-		}
-
-		inflightTTL := min(dedupTTL, 5*time.Minute)
-		if inflightTTL < time.Second {
-			inflightTTL = time.Second
-		}
-		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !inflightClaimed {
-			return 0, nil, ErrWebhookInProgress
-		}
-		defer releaseKey(inflightKey)
-
-		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !claimed {
-			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
-		}
-		defer func() {
-			if !completed {
-				releaseKey(dedupKey)
-			}
-		}()
+	dedupKey := ""
+	if alertID := fields.AlertID(); alertID != "" {
+		dedupKey = fmt.Sprintf("paddle:classic:%s:%s", env, alertID)
 	}
-
+	var invoke func() error
 	if onEvent != nil {
-		if err := onEvent(ctx, fields); err != nil {
-			return 0, nil, err
+		invoke = func() error {
+			return onEvent(ctx, fields)
 		}
 	}
-	completed = true
-
-	return http.StatusOK, map[string]any{"received": true}, nil
+	return runWebhookWithDedup(ctx, cfg, dedup, dedupKey, invoke)
 }

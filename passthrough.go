@@ -3,6 +3,7 @@ package paddle
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 )
 
@@ -212,15 +213,21 @@ func BuildPassthroughWithDropOrder(fields map[string]any, maxLength int, dropOrd
 	return string(b), nil
 }
 
-// ParsePassthroughMap decodes a Paddle passthrough JSON string into a map.
-// Returns an empty map on empty or malformed JSON.
+// ParsePassthroughMap decodes a Paddle passthrough JSON string into a map,
+// preserving exact integer precision via json.Number.
+// Returns an empty map on empty, malformed, or multi-value JSON.
 func ParsePassthroughMap(raw string) map[string]any {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return map[string]any{}
 	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	var out map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil || out == nil {
+	if err := dec.Decode(&out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return map[string]any{}
 	}
 	return out
@@ -335,6 +342,14 @@ func IsTruthyFlag(v any) bool {
 	switch t := v.(type) {
 	case bool:
 		return t
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i == 1
+		}
+		if f, err := t.Float64(); err == nil {
+			return f == 1
+		}
+		return false
 	case float64:
 		return t == 1
 	case int:

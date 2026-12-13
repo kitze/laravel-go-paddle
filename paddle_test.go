@@ -21,6 +21,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/crypt"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
@@ -868,6 +869,10 @@ func TestWebhookHTTPHandlersAndConcurrency(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseWorker)
+
 	errA := make(chan error, 1)
 	go func() {
 		_, _, err := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *paddle.BillingWebhookEvent) error {
@@ -877,7 +882,13 @@ func TestWebhookHTTPHandlersAndConcurrency(t *testing.T) {
 		})
 		errA <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-errA:
+		t.Fatalf("first delivery exited before callback: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for callback entry")
+	}
 
 	var wg sync.WaitGroup
 	var inProgressCount atomic.Int32
@@ -896,7 +907,7 @@ func TestWebhookHTTPHandlersAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 5 ErrWebhookInProgress responses, got %d", inProgressCount.Load())
 	}
 
-	close(release)
+	releaseWorker()
 	if err := <-errA; err != nil {
 		t.Fatalf("first delivery failed: %v", err)
 	}
@@ -1032,5 +1043,416 @@ func TestEnvironmentURLsClassicErrorsAndWebhookPanicRelease(t *testing.T) {
 	})
 	if err != nil || status != http.StatusOK || !ranBillingRetry {
 		t.Fatalf("billing retry after panic = (%d, %v, ran=%v)", status, err, ranBillingRetry)
+	}
+}
+
+type failingReleaseDedupStore struct {
+	inner       *paddle.MemoryDedupStore
+	failRelease bool
+}
+
+func (s *failingReleaseDedupStore) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return s.inner.Claim(ctx, key, ttl)
+}
+
+func (s *failingReleaseDedupStore) Release(ctx context.Context, key string) error {
+	if s.failRelease {
+		return errors.New("release failed")
+	}
+	return s.inner.Release(ctx, key)
+}
+
+func TestAuditRegressionWebhookDedupLeasesAndCleanupErrors(t *testing.T) {
+	t.Parallel()
+
+	// 1. Completion-after-success & lease ownership with fake clock:
+	// Worker A acquires lease, lease expires before A finishes, Worker B acquires lease,
+	// Worker A finishes/releases — Worker B must retain its lease and NOT be deleted by A.
+	var clkMu sync.Mutex
+	curTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		curTime = curTime.Add(d)
+		clkMu.Unlock()
+	}
+
+	store := paddle.NewMemoryDedupStoreWithClock(nowFn)
+	secret := "pdl_ntfset_lease_test"
+	cfg := paddle.Config{
+		Enabled:                 true,
+		Env:                     "sandbox",
+		WebhookSecretSandbox:    secret,
+		WebhookToleranceSeconds: 300,
+		WebhookDedupTTLSeconds:  86400,
+	}
+	body := []byte(`{"event_id":"evt_lease_1","event_type":"customer.created","data":{"id":"ctm_1","email":"a@b.com"}}`)
+
+	// Simulate crash after lease acquisition (without completion record):
+	// Completion record is NOT created until callback succeeds.
+	ok, err := store.AcquireLease(context.Background(), "paddle:billing:sandbox:evt_crash:inflight", "dead-worker", 5*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("AcquireLease: %v %v", ok, err)
+	}
+	advance(6 * time.Minute)
+	crashBody := []byte(`{"event_id":"evt_crash","event_type":"customer.created","data":{"id":"ctm_crash","email":"c@d.com"}}`)
+	crashSig, _ := paddle.SignBillingWebhook(secret, nowFn().Unix(), crashBody)
+	crashReq := httptest.NewRequest(http.MethodPost, "/webhooks/paddle", bytes.NewReader(crashBody))
+	crashReq.Header.Set("Paddle-Signature", crashSig)
+	invoked := false
+	st, payload, err := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, store, crashReq, nowFn(), func(context.Context, *paddle.BillingWebhookEvent) error {
+		invoked = true
+		return nil
+	})
+	if err != nil || st != http.StatusOK || !invoked || payload["duplicate"] == true {
+		t.Fatalf("post-crash retry failed: st=%d payload=%v err=%v invoked=%v", st, payload, err, invoked)
+	}
+
+	// Worker A vs Worker B lease ownership test.
+	sigA, _ := paddle.SignBillingWebhook(secret, nowFn().Unix(), body)
+	makeReqA := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/paddle", bytes.NewReader(body))
+		req.Header.Set("Paddle-Signature", sigA)
+		return req
+	}
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	errA := make(chan error, 1)
+	go func() {
+		_, _, e := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, store, makeReqA(), nowFn(), func(context.Context, *paddle.BillingWebhookEvent) error {
+			close(enteredA)
+			<-releaseA
+			return errors.New("worker A failed")
+		})
+		errA <- e
+	}()
+	select {
+	case <-enteredA:
+	case e := <-errA:
+		t.Fatalf("worker A exited before callback: %v", e)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker A")
+	}
+
+	// Expire Worker A's 5-minute lease while A is still stuck.
+	advance(6 * time.Minute)
+	sig2, _ := paddle.SignBillingWebhook(secret, nowFn().Unix(), body)
+	makeReq2 := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/paddle", bytes.NewReader(body))
+		req.Header.Set("Paddle-Signature", sig2)
+		return req
+	}
+
+	enteredB := make(chan struct{})
+	releaseB := make(chan struct{})
+	errB := make(chan error, 1)
+	go func() {
+		_, _, e := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, store, makeReq2(), nowFn(), func(context.Context, *paddle.BillingWebhookEvent) error {
+			close(enteredB)
+			<-releaseB
+			return nil
+		})
+		errB <- e
+	}()
+	select {
+	case <-enteredB:
+	case e := <-errB:
+		t.Fatalf("worker B exited before callback: %v", e)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker B")
+	}
+
+	// Worker A fails and tries to release its old lease; Worker B's lease must remain intact.
+	close(releaseA)
+	if e := <-errA; e == nil {
+		t.Fatal("expected worker A error")
+	}
+
+	// Worker C arriving while B is still running must get ErrWebhookInProgress.
+	if _, _, e := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, store, makeReq2(), nowFn(), nil); !errors.Is(e, paddle.ErrWebhookInProgress) {
+		t.Fatalf("expected ErrWebhookInProgress while worker B holds lease, got %v", e)
+	}
+	close(releaseB)
+	if e := <-errB; e != nil {
+		t.Fatalf("worker B failed: %v", e)
+	}
+
+	// 2. Cleanup failure on legacy DedupStore must be joined and surfaced rather than silently dropped.
+	faulty := &failingReleaseDedupStore{inner: paddle.NewMemoryDedupStore(), failRelease: true}
+	cbErr := errors.New("handler boom")
+	_, _, gotErr := paddle.ProcessBillingWebhookRequest(context.Background(), cfg, faulty, makeReq2(), nowFn(), func(context.Context, *paddle.BillingWebhookEvent) error {
+		return cbErr
+	})
+	if !errors.Is(gotErr, cbErr) || !strings.Contains(gotErr.Error(), "release failed") {
+		t.Fatalf("expected joined callback + release error, got %v", gotErr)
+	}
+}
+
+func TestAuditRegressionClassicDisabledCacheCloningEmptyCatalogAndInvalidation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Disabled Classic client must return ErrDisabled without making any network requests.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	disabled := paddle.NewClassicClient(paddle.Config{
+		Enabled:                false,
+		VendorID:               123,
+		VendorAuthCode:         "secret",
+		ClassicVendorsBaseURL:  srv.URL,
+		ClassicCheckoutBaseURL: srv.URL,
+		HTTPClient:             srv.Client(),
+	})
+	if _, err := disabled.GetPlans(context.Background()); !errors.Is(err, paddle.ErrDisabled) {
+		t.Fatalf("disabled GetPlans = %v, want ErrDisabled", err)
+	}
+	if _, err := disabled.GetCachedPlans(context.Background()); !errors.Is(err, paddle.ErrDisabled) {
+		t.Fatalf("disabled GetCachedPlans = %v, want ErrDisabled", err)
+	}
+	if err := disabled.CancelSubscription(context.Background(), 42); !errors.Is(err, paddle.ErrDisabled) {
+		t.Fatalf("disabled CancelSubscription = %v, want ErrDisabled", err)
+	}
+	if _, err := disabled.GetCheckoutPrices(context.Background(), map[string]any{"product_ids": "1"}); !errors.Is(err, paddle.ErrDisabled) {
+		t.Fatalf("disabled GetCheckoutPrices = %v, want ErrDisabled", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("disabled Classic client made %d network requests, want 0", calls.Load())
+	}
+
+	// 2. Empty plan catalog must be cached (only 1 upstream call).
+	var emptyCalls atomic.Int32
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		emptyCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "response": []any{}})
+	}))
+	defer emptySrv.Close()
+
+	emptyClient := paddle.NewClassicClient(paddle.Config{
+		Enabled:               true,
+		VendorID:              1,
+		VendorAuthCode:        "tok",
+		ClassicVendorsBaseURL: emptySrv.URL,
+		HTTPClient:            emptySrv.Client(),
+	})
+	for range 3 {
+		plans, err := emptyClient.GetCachedPlans(context.Background())
+		if err != nil || len(plans) != 0 {
+			t.Fatalf("GetCachedPlans empty = (%v, %v)", plans, err)
+		}
+	}
+	if emptyCalls.Load() != 1 {
+		t.Fatalf("empty catalog fetched %d times, want 1", emptyCalls.Load())
+	}
+
+	// 3. Deep-copied price maps + ClearPlansCache during in-flight refresh prevents stale repopulation.
+	var phase atomic.Int32
+	inFlightStarted := make(chan struct{})
+	unblockOld := make(chan struct{})
+	planSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := phase.Add(1)
+		if p == 1 {
+			close(inFlightStarted)
+			<-unblockOld
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"response": []map[string]any{{
+					"id":              1,
+					"name":            "Old Plan",
+					"initial_price":   map[string]any{"USD": "10.00"},
+					"recurring_price": map[string]any{"USD": "10.00"},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"response": []map[string]any{{
+				"id":              2,
+				"name":            "New Plan",
+				"initial_price":   map[string]any{"USD": "20.00"},
+				"recurring_price": map[string]any{"USD": "20.00"},
+			}},
+		})
+	}))
+	defer planSrv.Close()
+
+	planClient := paddle.NewClassicClient(paddle.Config{
+		Enabled:               true,
+		VendorID:              1,
+		VendorAuthCode:        "tok",
+		ClassicVendorsBaseURL: planSrv.URL,
+		HTTPClient:            planSrv.Client(),
+	})
+
+	doneOld := make(chan struct{})
+	go func() {
+		defer close(doneOld)
+		_, _ = planClient.GetCachedPlans(context.Background())
+	}()
+	<-inFlightStarted
+	planClient.ClearPlansCache()
+	close(unblockOld)
+	<-doneOld
+
+	fresh, err := planClient.GetCachedPlans(context.Background())
+	if err != nil || len(fresh) != 1 || fresh[0].Name != "New Plan" {
+		t.Fatalf("expected New Plan after invalidation during in-flight refresh, got %+v err=%v", fresh, err)
+	}
+	// Mutating returned price maps must not corrupt cache.
+	fresh[0].InitialPrice["USD"] = "999.99"
+	fresh[0].RecurringPrice["USD"] = "999.99"
+	cachedAgain, err := planClient.GetCachedPlans(context.Background())
+	if err != nil || cachedAgain[0].InitialPrice["USD"] != "20.00" || cachedAgain[0].RecurringPrice["USD"] != "20.00" {
+		t.Fatalf("price map mutation leaked into cache: %+v", cachedAgain)
+	}
+}
+
+func TestAuditRegressionEmptyPayloadsSizeLimitsLineItemsPassthroughPatchAndConfig(t *testing.T) {
+	t.Parallel()
+
+	// 1. Billing rejects empty body / missing data / null data / oversized body, and decodes Details.LineItems.
+	var mode atomic.Int32
+	bSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusOK) // empty body
+		case 2:
+			_, _ = w.Write([]byte(`{"data":null}`))
+		case 3:
+			_, _ = w.Write([]byte(`{}`))
+		case 4:
+			// Oversized response > 8 MiB
+			w.WriteHeader(http.StatusOK)
+			chunk := bytes.Repeat([]byte("a"), 1<<20)
+			for range 9 {
+				_, _ = w.Write(chunk)
+			}
+		case 5:
+			_, _ = w.Write([]byte(`{"data":{"id":"txn_1","status":"completed","currency_code":"USD","details":{"line_items":[{"id":"txnitm_1","price_id":"pri_1","quantity":2}]}}}`))
+		case 6:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	defer bSrv.Close()
+
+	bClient := paddle.NewBillingClient(paddle.Config{
+		Enabled:           true,
+		Env:               "sandbox",
+		APIKeySandbox:     "pdl_sdbx_test",
+		BillingAPIBaseURL: bSrv.URL,
+		HTTPClient:        bSrv.Client(),
+	})
+
+	for _, m := range []int32{1, 2, 3, 4} {
+		mode.Store(m)
+		if _, err := bClient.GetTransaction(context.Background(), "txn_1"); err == nil {
+			t.Errorf("mode %d: expected error for invalid/oversized Billing response", m)
+		}
+	}
+	mode.Store(5)
+	txn, err := bClient.GetTransaction(context.Background(), "txn_1")
+	if err != nil || txn.Details == nil || len(txn.Details.LineItems) != 1 || txn.Details.LineItems[0].ID != "txnitm_1" {
+		t.Fatalf("expected Details.LineItems with txnitm_1, got %+v err=%v", txn, err)
+	}
+	mode.Store(6)
+	emptyList, err := bClient.ListTransactions(context.Background(), paddle.ListBillingTransactionsOptions{})
+	if err != nil || len(emptyList.Data) != 0 {
+		t.Fatalf("expected valid empty list response, got %+v err=%v", emptyList, err)
+	}
+
+	// 2. Classic rejects missing/null response payload when dst != nil, while allowing bodyless CancelSubscription.
+	var cMode atomic.Int32
+	cSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch cMode.Load() {
+		case 1:
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"success":true,"response":null}`))
+		case 3:
+			_, _ = w.Write([]byte(`{"success":true,"response":{"url":""}}`))
+		}
+	}))
+	defer cSrv.Close()
+	cClient := paddle.NewClassicClient(paddle.Config{
+		Enabled:               true,
+		VendorID:              1,
+		VendorAuthCode:        "tok",
+		ClassicVendorsBaseURL: cSrv.URL,
+		HTTPClient:            cSrv.Client(),
+	})
+	for _, m := range []int32{1, 2, 3} {
+		cMode.Store(m)
+		if _, err := cClient.GeneratePayLink(context.Background(), map[string]any{"product_id": 1}); err == nil {
+			t.Errorf("classic mode %d: expected error for missing/empty pay link", m)
+		}
+	}
+	cMode.Store(1)
+	if err := cClient.CancelSubscription(context.Background(), 123); err != nil {
+		t.Fatalf("bodyless CancelSubscription should succeed, got %v", err)
+	}
+
+	// 3. Passthrough preserves >2^53 int precision and supports json.Number in IsTruthyFlag.
+	rawPT := `{"ref_id":9007199254740993,"analytics_opt_out":1}`
+	pt := paddle.ParsePassthrough(rawPT)
+	num, ok := pt.Extra["ref_id"].(json.Number)
+	if !ok || num.String() != "9007199254740993" {
+		t.Fatalf("passthrough lost integer precision: %#v", pt.Extra["ref_id"])
+	}
+	if !paddle.IsTruthyFlag(pt.AnalyticsOptOutRaw) {
+		t.Fatalf("IsTruthyFlag failed for json.Number(1): %#v", pt.AnalyticsOptOutRaw)
+	}
+
+	// 4. UpdateBillingCustomerRequest supports omitted, empty {}, and explicit null clearing.
+	clearReq := paddle.UpdateBillingCustomerRequest{ClearName: true, ClearCustomData: true}
+	rawClear, err := json.Marshal(clearReq)
+	if err != nil {
+		t.Fatalf("marshal clearReq: %v", err)
+	}
+	if !strings.Contains(string(rawClear), `"name":null`) || !strings.Contains(string(rawClear), `"custom_data":null`) {
+		t.Fatalf("expected explicit nulls in %s", string(rawClear))
+	}
+	emptyMapReq := paddle.UpdateBillingCustomerRequest{CustomData: map[string]any{}}
+	rawEmpty, _ := json.Marshal(emptyMapReq)
+	if string(rawEmpty) != `{"custom_data":{}}` {
+		t.Fatalf("expected empty custom_data object, got %s", string(rawEmpty))
+	}
+
+	// 5. Registration rejects malformed PADDLE_VENDOR_ID and colliding webhook paths.
+	badVIDEnv := config.NewEnv(map[string]string{
+		"APP_ENV":          "testing",
+		"APP_KEY":          crypt.GenerateKey(crypt.AES256CBC),
+		"PADDLE_VENDOR_ID": "not-a-number",
+	})
+	if _, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(badVIDEnv),
+		Env:      badVIDEnv,
+		Packages: []laravel.Package{paddle.New()},
+	}); err == nil {
+		t.Fatal("expected error for malformed PADDLE_VENDOR_ID")
+	}
+
+	collideEnv := config.NewEnv(map[string]string{
+		"APP_ENV":                     "testing",
+		"APP_KEY":                     crypt.GenerateKey(crypt.AES256CBC),
+		"PADDLE_CLASSIC_WEBHOOK_PATH": "/webhooks/same",
+		"PADDLE_WEBHOOK_PATH":         "/webhooks/same/",
+	})
+	if _, err := laravel.New(laravel.Options{
+		Config: config.FromEnv(collideEnv),
+		Env:    collideEnv,
+		Packages: []laravel.Package{paddle.New(func(c *paddle.Config) {
+			c.OnClassicWebhook = func(context.Context, paddle.ClassicWebhookEvent) error { return nil }
+			c.OnBillingWebhook = func(context.Context, *paddle.BillingWebhookEvent) error { return nil }
+		})},
+	}); err == nil {
+		t.Fatal("expected error for colliding classic and billing webhook paths")
 	}
 }

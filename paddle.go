@@ -6,8 +6,11 @@ package paddle
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -29,6 +32,7 @@ const (
 	DefaultClassicWebhookPath      = "/webhooks/paddle/classic"
 	DefaultBillingWebhookPath      = "/webhooks/paddle"
 	DefaultClassicPlansCacheTTL    = time.Hour
+	maxAPIResponseBytes            = 8 << 20
 )
 
 // Environment selects Paddle sandbox or production endpoints.
@@ -182,47 +186,269 @@ type DedupStore interface {
 	Release(ctx context.Context, key string) error
 }
 
-// MemoryDedupStore is a thread-safe in-memory DedupStore with TTL eviction.
+// DedupChecker is an optional interface implemented by DedupStore backends that
+// can check for an existing completion record without prematurely claiming it.
+type DedupChecker interface {
+	Has(ctx context.Context, key string) (bool, error)
+}
+
+// OwnedLeaseStore is an optional interface implemented by DedupStore backends that
+// track lease ownership so an expired worker cannot release another worker's lease.
+type OwnedLeaseStore interface {
+	AcquireLease(ctx context.Context, key, owner string, ttl time.Duration) (bool, error)
+	ReleaseLease(ctx context.Context, key, owner string) error
+}
+
+type dedupEntry struct {
+	expires time.Time
+	owner   string
+}
+
+// MemoryDedupStore is a thread-safe in-memory DedupStore with TTL eviction and lease ownership.
 type MemoryDedupStore struct {
 	mu        sync.Mutex
-	entries   map[string]time.Time
+	entries   map[string]dedupEntry
 	lastSweep time.Time
+	nowFn     func() time.Time
 }
 
 // NewMemoryDedupStore creates a thread-safe in-memory webhook deduplication store.
 func NewMemoryDedupStore() *MemoryDedupStore {
-	return &MemoryDedupStore{entries: make(map[string]time.Time)}
+	return &MemoryDedupStore{entries: make(map[string]dedupEntry)}
 }
 
-// Claim atomically claims key for ttl if not already active.
-func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
-	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.entries == nil {
-		s.entries = make(map[string]time.Time)
+// NewMemoryDedupStoreWithClock creates an in-memory store using a custom clock (useful for tests).
+func NewMemoryDedupStoreWithClock(nowFn func() time.Time) *MemoryDedupStore {
+	return &MemoryDedupStore{
+		entries: make(map[string]dedupEntry),
+		nowFn:   nowFn,
 	}
+}
+
+func (s *MemoryDedupStore) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *MemoryDedupStore) sweepLocked(now time.Time) {
 	if len(s.entries) > 0 && (s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= time.Minute) {
-		for k, exp := range s.entries {
-			if !now.Before(exp) {
+		for k, entry := range s.entries {
+			if !now.Before(entry.expires) {
 				delete(s.entries, k)
 			}
 		}
 		s.lastSweep = now
 	}
-	if exp, exists := s.entries[key]; exists && now.Before(exp) {
+}
+
+// Has reports whether key is currently active (unexpired) in the store.
+func (s *MemoryDedupStore) Has(_ context.Context, key string) (bool, error) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+	entry, exists := s.entries[key]
+	if !exists {
 		return false, nil
 	}
-	s.entries[key] = now.Add(ttl)
+	if !now.Before(entry.expires) {
+		delete(s.entries, key)
+		return false, nil
+	}
 	return true, nil
 }
 
-// Release removes key so a failed handler delivery can be retried.
+// Claim atomically claims key for ttl if not already active.
+func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	return s.AcquireLease(context.Background(), key, "", ttl)
+}
+
+// AcquireLease atomically acquires an ownership-tagged lease on key for ttl.
+func (s *MemoryDedupStore) AcquireLease(_ context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[string]dedupEntry)
+	}
+	s.sweepLocked(now)
+	if entry, exists := s.entries[key]; exists && now.Before(entry.expires) {
+		return false, nil
+	}
+	s.entries[key] = dedupEntry{expires: now.Add(ttl), owner: owner}
+	return true, nil
+}
+
+// Release removes key unconditionally.
 func (s *MemoryDedupStore) Release(_ context.Context, key string) error {
 	s.mu.Lock()
 	delete(s.entries, key)
 	s.mu.Unlock()
 	return nil
+}
+
+// ReleaseLease removes key only if its current owner matches owner.
+func (s *MemoryDedupStore) ReleaseLease(_ context.Context, key, owner string) error {
+	s.mu.Lock()
+	if entry, exists := s.entries[key]; exists && entry.owner == owner {
+		delete(s.entries, key)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func newLeaseOwnerToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func runWebhookWithDedup(
+	ctx context.Context,
+	cfg Config,
+	dedup DedupStore,
+	dedupKey string,
+	invoke func() error,
+) (status int, payload map[string]any, err error) {
+	if dedup == nil || dedupKey == "" {
+		if invoke != nil {
+			if cbErr := invoke(); cbErr != nil {
+				return 0, nil, cbErr
+			}
+		}
+		return http.StatusOK, map[string]any{"received": true}, nil
+	}
+
+	inflightKey := dedupKey + ":inflight"
+	dedupTTL := cfg.DedupTTL()
+	inflightTTL := min(dedupTTL, 5*time.Minute)
+	if inflightTTL < time.Second {
+		inflightTTL = time.Second
+	}
+
+	newRelCtx := func() (context.Context, context.CancelFunc) {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		return context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+	}
+
+	var releaseInflight func() error
+	if leaseStore, ok := dedup.(OwnedLeaseStore); ok {
+		owner := newLeaseOwnerToken()
+		claimed, claimErr := leaseStore.AcquireLease(ctx, inflightKey, owner, inflightTTL)
+		if claimErr != nil {
+			return 0, nil, claimErr
+		}
+		if !claimed {
+			return 0, nil, ErrWebhookInProgress
+		}
+		releaseInflight = func() error {
+			relCtx, cancel := newRelCtx()
+			defer cancel()
+			return leaseStore.ReleaseLease(relCtx, inflightKey, owner)
+		}
+	} else {
+		claimed, claimErr := dedup.Claim(ctx, inflightKey, inflightTTL)
+		if claimErr != nil {
+			return 0, nil, claimErr
+		}
+		if !claimed {
+			return 0, nil, ErrWebhookInProgress
+		}
+		releaseInflight = func() error {
+			relCtx, cancel := newRelCtx()
+			defer cancel()
+			return dedup.Release(relCtx, inflightKey)
+		}
+	}
+
+	defer func() {
+		relErr := releaseInflight()
+		if relErr != nil {
+			if err != nil {
+				err = errors.Join(err, relErr)
+			} else if status == 0 {
+				err = relErr
+			}
+		}
+	}()
+
+	// Completion-after-success lifecycle when store supports Has().
+	if checker, ok := dedup.(DedupChecker); ok {
+		alreadyDone, hasErr := checker.Has(ctx, dedupKey)
+		if hasErr != nil {
+			return 0, nil, hasErr
+		}
+		if alreadyDone {
+			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
+		}
+		if invoke != nil {
+			if cbErr := invoke(); cbErr != nil {
+				return 0, nil, cbErr
+			}
+		}
+		claimed, claimErr := dedup.Claim(ctx, dedupKey, dedupTTL)
+		if claimErr != nil {
+			return 0, nil, claimErr
+		}
+		if !claimed {
+			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
+		}
+		return http.StatusOK, map[string]any{"received": true}, nil
+	}
+
+	// Legacy DedupStore fallback: claim before invoke and propagate any Release error on failure.
+	completed := false
+	claimed, claimErr := dedup.Claim(ctx, dedupKey, dedupTTL)
+	if claimErr != nil {
+		return 0, nil, claimErr
+	}
+	if !claimed {
+		return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
+	}
+	defer func() {
+		if !completed {
+			relCtx, cancel := newRelCtx()
+			defer cancel()
+			if relErr := dedup.Release(relCtx, dedupKey); relErr != nil {
+				err = errors.Join(err, relErr)
+			}
+		}
+	}()
+
+	if invoke != nil {
+		if cbErr := invoke(); cbErr != nil {
+			return 0, nil, cbErr
+		}
+	}
+	completed = true
+	return http.StatusOK, map[string]any{"received": true}, nil
+}
+
+func readBoundedAPIResponse(r io.Reader, op string) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, &APIError{
+			Operation: op,
+			Status:    http.StatusBadGateway,
+			Message:   fmt.Sprintf("paddle: %s read body error", op),
+			Err:       err,
+		}
+	}
+	if len(raw) > maxAPIResponseBytes {
+		return nil, &APIError{
+			Operation: op,
+			Status:    http.StatusBadGateway,
+			Message:   "paddle: response exceeds size limit",
+		}
+	}
+	return raw, nil
 }
 
 // Config configures Paddle Classic, Paddle Billing, webhook handlers, and Laravel integration.
@@ -435,9 +661,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 
 	vendorID := 0
 	if rawVID := strings.TrimSpace(env.String("PADDLE_VENDOR_ID", "")); rawVID != "" {
-		if parsed, err := strconv.Atoi(rawVID); err == nil {
-			vendorID = parsed
+		parsed, err := strconv.Atoi(rawVID)
+		if err != nil || parsed <= 0 {
+			return errors.New("paddle: PADDLE_VENDOR_ID must be a positive integer")
 		}
+		vendorID = parsed
 	}
 
 	cfg := Config{
@@ -477,6 +705,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	billingPath, err := cfg.NormalizedBillingWebhookPath()
 	if err != nil {
 		return err
+	}
+	if cfg.OnClassicWebhook != nil && cfg.OnBillingWebhook != nil && classicPath == billingPath {
+		return errors.New("paddle: classic and billing webhook paths must differ")
 	}
 
 	p.cfg = cfg

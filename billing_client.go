@@ -159,10 +159,22 @@ type BillingTransactionTotals struct {
 	CurrencyCode string `json:"currency_code,omitempty"`
 }
 
+// BillingTransactionLineItem represents a calculated line item on a Paddle Billing transaction,
+// including the line-item ID required to build partial adjustment requests.
+type BillingTransactionLineItem struct {
+	ID         string                    `json:"id"`
+	PriceID    string                    `json:"price_id,omitempty"`
+	Quantity   int                       `json:"quantity,omitempty"`
+	TaxRate    string                    `json:"tax_rate,omitempty"`
+	UnitTotals *BillingTransactionTotals `json:"unit_totals,omitempty"`
+	Totals     *BillingTransactionTotals `json:"totals,omitempty"`
+}
+
 // BillingTransactionDetails holds calculated totals and line items for a transaction.
 type BillingTransactionDetails struct {
-	Totals         *BillingTransactionTotals `json:"totals,omitempty"`
-	AdjustedTotals *BillingTransactionTotals `json:"adjusted_totals,omitempty"`
+	Totals         *BillingTransactionTotals    `json:"totals,omitempty"`
+	AdjustedTotals *BillingTransactionTotals    `json:"adjusted_totals,omitempty"`
+	LineItems      []BillingTransactionLineItem `json:"line_items,omitempty"`
 }
 
 // BillingTransactionItem represents an item on a Paddle Billing transaction.
@@ -293,12 +305,45 @@ type CreateBillingCustomerRequest struct {
 }
 
 // UpdateBillingCustomerRequest is the body for PATCH /customers/{id}.
+// Use ClearName, ClearLocale, or ClearCustomData to explicitly emit JSON null
+// for nullable fields while leaving unset fields omitted.
 type UpdateBillingCustomerRequest struct {
-	Email      *string        `json:"email,omitempty"`
-	Name       *string        `json:"name,omitempty"`
-	Status     *string        `json:"status,omitempty"`
-	Locale     *string        `json:"locale,omitempty"`
-	CustomData map[string]any `json:"custom_data,omitempty"`
+	Email           *string        `json:"email,omitempty"`
+	Name            *string        `json:"name,omitempty"`
+	Status          *string        `json:"status,omitempty"`
+	Locale          *string        `json:"locale,omitempty"`
+	CustomData      map[string]any `json:"custom_data,omitempty"`
+	ClearName       bool           `json:"-"`
+	ClearLocale     bool           `json:"-"`
+	ClearCustomData bool           `json:"-"`
+}
+
+// MarshalJSON preserves partial-update omission while allowing explicit null clearing
+// and empty map serialization for custom_data.
+func (r UpdateBillingCustomerRequest) MarshalJSON() ([]byte, error) {
+	payload := make(map[string]any)
+	if r.Email != nil {
+		payload["email"] = *r.Email
+	}
+	if r.ClearName {
+		payload["name"] = nil
+	} else if r.Name != nil {
+		payload["name"] = *r.Name
+	}
+	if r.Status != nil {
+		payload["status"] = *r.Status
+	}
+	if r.ClearLocale {
+		payload["locale"] = nil
+	} else if r.Locale != nil {
+		payload["locale"] = *r.Locale
+	}
+	if r.ClearCustomData {
+		payload["custom_data"] = nil
+	} else if r.CustomData != nil {
+		payload["custom_data"] = r.CustomData
+	}
+	return json.Marshal(payload)
 }
 
 // CreateBillingProductRequest is the body for POST /products.
@@ -387,6 +432,9 @@ func (c *BillingClient) ListSubscriptions(ctx context.Context, opts ListBillingS
 	if err := c.doJSON(ctx, "list_subscriptions", http.MethodGet, withQuery("/subscriptions", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_subscriptions")
+	}
 	return &out, nil
 }
 
@@ -396,12 +444,15 @@ func (c *BillingClient) GetSubscription(ctx context.Context, subscriptionID stri
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingSubscription `json:"data"`
+		Data *BillingSubscription `json:"data"`
 	}
 	if err := c.doJSON(ctx, "get_subscription", http.MethodGet, "/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), nil, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("get_subscription")
+	}
+	return env.Data, nil
 }
 
 // UpdateSubscription updates a Paddle Billing subscription (PATCH /subscriptions/{id}).
@@ -410,12 +461,15 @@ func (c *BillingClient) UpdateSubscription(ctx context.Context, subscriptionID s
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingSubscription `json:"data"`
+		Data *BillingSubscription `json:"data"`
 	}
 	if err := c.doJSON(ctx, "update_subscription", http.MethodPatch, "/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID)), patch, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("update_subscription")
+	}
+	return env.Data, nil
 }
 
 // CancelSubscription cancels a Paddle Billing subscription (POST /subscriptions/{id}/cancel).
@@ -424,12 +478,15 @@ func (c *BillingClient) CancelSubscription(ctx context.Context, subscriptionID s
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingSubscription `json:"data"`
+		Data *BillingSubscription `json:"data"`
 	}
 	if err := c.doJSON(ctx, "cancel_subscription", http.MethodPost, "/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID))+"/cancel", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("cancel_subscription")
+	}
+	return env.Data, nil
 }
 
 // PauseSubscription pauses a Paddle Billing subscription (POST /subscriptions/{id}/pause).
@@ -438,12 +495,15 @@ func (c *BillingClient) PauseSubscription(ctx context.Context, subscriptionID st
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingSubscription `json:"data"`
+		Data *BillingSubscription `json:"data"`
 	}
 	if err := c.doJSON(ctx, "pause_subscription", http.MethodPost, "/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID))+"/pause", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("pause_subscription")
+	}
+	return env.Data, nil
 }
 
 // ResumeSubscription resumes a paused Paddle Billing subscription (POST /subscriptions/{id}/resume).
@@ -452,12 +512,15 @@ func (c *BillingClient) ResumeSubscription(ctx context.Context, subscriptionID s
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingSubscription `json:"data"`
+		Data *BillingSubscription `json:"data"`
 	}
 	if err := c.doJSON(ctx, "resume_subscription", http.MethodPost, "/subscriptions/"+url.PathEscape(strings.TrimSpace(subscriptionID))+"/resume", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("resume_subscription")
+	}
+	return env.Data, nil
 }
 
 // ListTransactions lists Paddle Billing transactions (GET /transactions).
@@ -472,6 +535,9 @@ func (c *BillingClient) ListTransactions(ctx context.Context, opts ListBillingTr
 	if err := c.doJSON(ctx, "list_transactions", http.MethodGet, withQuery("/transactions", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_transactions")
+	}
 	return &out, nil
 }
 
@@ -481,12 +547,15 @@ func (c *BillingClient) GetTransaction(ctx context.Context, transactionID string
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingTransaction `json:"data"`
+		Data *BillingTransaction `json:"data"`
 	}
 	if err := c.doJSON(ctx, "get_transaction", http.MethodGet, "/transactions/"+url.PathEscape(strings.TrimSpace(transactionID)), nil, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("get_transaction")
+	}
+	return env.Data, nil
 }
 
 // CreateTransaction creates a new Paddle Billing transaction (POST /transactions).
@@ -495,12 +564,15 @@ func (c *BillingClient) CreateTransaction(ctx context.Context, req CreateBilling
 		return nil, &APIError{Operation: "create_transaction", Status: http.StatusUnprocessableEntity, Message: "paddle: items must not be empty"}
 	}
 	var env struct {
-		Data BillingTransaction `json:"data"`
+		Data *BillingTransaction `json:"data"`
 	}
 	if err := c.doJSON(ctx, "create_transaction", http.MethodPost, "/transactions", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("create_transaction")
+	}
+	return env.Data, nil
 }
 
 // ListCustomers lists Paddle Billing customers (GET /customers).
@@ -516,6 +588,9 @@ func (c *BillingClient) ListCustomers(ctx context.Context, opts ListBillingCusto
 	if err := c.doJSON(ctx, "list_customers", http.MethodGet, withQuery("/customers", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_customers")
+	}
 	return &out, nil
 }
 
@@ -525,12 +600,15 @@ func (c *BillingClient) GetCustomer(ctx context.Context, customerID string) (*Bi
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingCustomer `json:"data"`
+		Data *BillingCustomer `json:"data"`
 	}
 	if err := c.doJSON(ctx, "get_customer", http.MethodGet, "/customers/"+url.PathEscape(strings.TrimSpace(customerID)), nil, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("get_customer")
+	}
+	return env.Data, nil
 }
 
 // CreateCustomer creates a Paddle Billing customer (POST /customers).
@@ -540,12 +618,15 @@ func (c *BillingClient) CreateCustomer(ctx context.Context, req CreateBillingCus
 		return nil, &APIError{Operation: "create_customer", Status: http.StatusUnprocessableEntity, Message: "paddle: customer email is required"}
 	}
 	var env struct {
-		Data BillingCustomer `json:"data"`
+		Data *BillingCustomer `json:"data"`
 	}
 	if err := c.doJSON(ctx, "create_customer", http.MethodPost, "/customers", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("create_customer")
+	}
+	return env.Data, nil
 }
 
 // UpdateCustomer updates a Paddle Billing customer (PATCH /customers/{id}).
@@ -554,12 +635,15 @@ func (c *BillingClient) UpdateCustomer(ctx context.Context, customerID string, r
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingCustomer `json:"data"`
+		Data *BillingCustomer `json:"data"`
 	}
 	if err := c.doJSON(ctx, "update_customer", http.MethodPatch, "/customers/"+url.PathEscape(strings.TrimSpace(customerID)), req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("update_customer")
+	}
+	return env.Data, nil
 }
 
 // ListProducts lists Paddle Billing products (GET /products).
@@ -575,6 +659,9 @@ func (c *BillingClient) ListProducts(ctx context.Context, opts ListBillingProduc
 	if err := c.doJSON(ctx, "list_products", http.MethodGet, withQuery("/products", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_products")
+	}
 	return &out, nil
 }
 
@@ -584,12 +671,15 @@ func (c *BillingClient) GetProduct(ctx context.Context, productID string) (*Bill
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingProduct `json:"data"`
+		Data *BillingProduct `json:"data"`
 	}
 	if err := c.doJSON(ctx, "get_product", http.MethodGet, "/products/"+url.PathEscape(strings.TrimSpace(productID)), nil, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("get_product")
+	}
+	return env.Data, nil
 }
 
 // CreateProduct creates a Paddle Billing product (POST /products).
@@ -598,12 +688,15 @@ func (c *BillingClient) CreateProduct(ctx context.Context, req CreateBillingProd
 		return nil, &APIError{Operation: "create_product", Status: http.StatusUnprocessableEntity, Message: "paddle: product name and tax_category are required"}
 	}
 	var env struct {
-		Data BillingProduct `json:"data"`
+		Data *BillingProduct `json:"data"`
 	}
 	if err := c.doJSON(ctx, "create_product", http.MethodPost, "/products", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("create_product")
+	}
+	return env.Data, nil
 }
 
 // ListPrices lists Paddle Billing prices (GET /prices).
@@ -619,6 +712,9 @@ func (c *BillingClient) ListPrices(ctx context.Context, opts ListBillingPricesOp
 	if err := c.doJSON(ctx, "list_prices", http.MethodGet, withQuery("/prices", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_prices")
+	}
 	return &out, nil
 }
 
@@ -628,12 +724,15 @@ func (c *BillingClient) GetPrice(ctx context.Context, priceID string) (*BillingP
 		return nil, ErrInvalidIdentifier
 	}
 	var env struct {
-		Data BillingPrice `json:"data"`
+		Data *BillingPrice `json:"data"`
 	}
 	if err := c.doJSON(ctx, "get_price", http.MethodGet, "/prices/"+url.PathEscape(strings.TrimSpace(priceID)), nil, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("get_price")
+	}
+	return env.Data, nil
 }
 
 // CreatePrice creates a Paddle Billing price (POST /prices).
@@ -642,12 +741,15 @@ func (c *BillingClient) CreatePrice(ctx context.Context, req CreateBillingPriceR
 		return nil, &APIError{Operation: "create_price", Status: http.StatusUnprocessableEntity, Message: "paddle: product_id and description are required"}
 	}
 	var env struct {
-		Data BillingPrice `json:"data"`
+		Data *BillingPrice `json:"data"`
 	}
 	if err := c.doJSON(ctx, "create_price", http.MethodPost, "/prices", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("create_price")
+	}
+	return env.Data, nil
 }
 
 // ListAdjustments lists Paddle Billing adjustments (GET /adjustments).
@@ -665,6 +767,9 @@ func (c *BillingClient) ListAdjustments(ctx context.Context, opts ListBillingAdj
 	if err := c.doJSON(ctx, "list_adjustments", http.MethodGet, withQuery("/adjustments", q), nil, &out); err != nil {
 		return nil, err
 	}
+	if out.Data == nil {
+		return nil, emptyDataError("list_adjustments")
+	}
 	return &out, nil
 }
 
@@ -674,12 +779,23 @@ func (c *BillingClient) CreateAdjustment(ctx context.Context, req CreateBillingA
 		return nil, &APIError{Operation: "create_adjustment", Status: http.StatusUnprocessableEntity, Message: "paddle: action, transaction_id, and reason are required"}
 	}
 	var env struct {
-		Data BillingAdjustment `json:"data"`
+		Data *BillingAdjustment `json:"data"`
 	}
 	if err := c.doJSON(ctx, "create_adjustment", http.MethodPost, "/adjustments", req, &env); err != nil {
 		return nil, err
 	}
-	return &env.Data, nil
+	if env.Data == nil || strings.TrimSpace(env.Data.ID) == "" {
+		return nil, emptyDataError("create_adjustment")
+	}
+	return env.Data, nil
+}
+
+func emptyDataError(op string) *APIError {
+	return &APIError{
+		Operation: op,
+		Status:    http.StatusBadGateway,
+		Message:   fmt.Sprintf("paddle: %s returned empty or missing data payload", op),
+	}
 }
 
 func (c *BillingClient) doJSON(ctx context.Context, op, method, path string, reqBody, out any) error {
@@ -728,14 +844,9 @@ func (c *BillingClient) doJSON(ctx context.Context, op, method, path string, req
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	respBytes, err := readBoundedAPIResponse(resp.Body, op)
 	if err != nil {
-		return &APIError{
-			Operation: op,
-			Status:    http.StatusBadGateway,
-			Message:   fmt.Sprintf("paddle: %s read body error", op),
-			Err:       err,
-		}
+		return err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -764,8 +875,16 @@ func (c *BillingClient) doJSON(ctx context.Context, op, method, path string, req
 		return apiErr
 	}
 
-	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
-		if err := json.Unmarshal(respBytes, out); err != nil {
+	if out != nil {
+		trimmed := bytes.TrimSpace(respBytes)
+		if len(trimmed) == 0 {
+			return &APIError{
+				Operation: op,
+				Status:    http.StatusBadGateway,
+				Message:   fmt.Sprintf("paddle: %s returned empty response body", op),
+			}
+		}
+		if err := json.Unmarshal(trimmed, out); err != nil {
 			return fmt.Errorf("paddle: decode %s response: %w", op, err)
 		}
 	}

@@ -301,55 +301,15 @@ func ProcessBillingWebhookRequest(
 		dedupID = event.NotificationID
 	}
 
-	completed := false
-	if dedup != nil && dedupID != "" {
-		dedupKey := fmt.Sprintf("paddle:billing:%s:%s", env, dedupID)
-		inflightKey := dedupKey + ":inflight"
-		dedupTTL := cfg.DedupTTL()
-
-		releaseKey := func(key string) {
-			baseCtx := ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
-			}
-			relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
-			defer cancel()
-			_ = dedup.Release(relCtx, key)
-		}
-
-		inflightTTL := min(dedupTTL, 5*time.Minute)
-		if inflightTTL < time.Second {
-			inflightTTL = time.Second
-		}
-		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !inflightClaimed {
-			return 0, nil, ErrWebhookInProgress
-		}
-		defer releaseKey(inflightKey)
-
-		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !claimed {
-			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
-		}
-		defer func() {
-			if !completed {
-				releaseKey(dedupKey)
-			}
-		}()
+	dedupKey := ""
+	if dedupID != "" {
+		dedupKey = fmt.Sprintf("paddle:billing:%s:%s", env, dedupID)
 	}
-
+	var invoke func() error
 	if onEvent != nil {
-		if err := onEvent(ctx, event); err != nil {
-			return 0, nil, err
+		invoke = func() error {
+			return onEvent(ctx, event)
 		}
 	}
-	completed = true
-
-	return http.StatusOK, map[string]any{"received": true}, nil
+	return runWebhookWithDedup(ctx, cfg, dedup, dedupKey, invoke)
 }

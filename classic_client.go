@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -147,15 +146,24 @@ type classicEnvelope struct {
 	} `json:"error"`
 }
 
+type plansFlight struct {
+	done  chan struct{}
+	gen   uint64
+	plans []ClassicPlan
+	err   error
+}
+
 // ClassicClient calls Paddle Classic Vendor API 2.0 and Checkout API 2.0.
 type ClassicClient struct {
 	cfg           Config
 	http          *http.Client
 	plansCacheTTL time.Duration
 
-	plansMu      sync.Mutex
-	cachedPlans  []ClassicPlan
-	plansExpires time.Time
+	plansMu       sync.Mutex
+	cachedPlans   []ClassicPlan
+	plansExpires  time.Time
+	plansGen      uint64
+	plansInflight *plansFlight
 }
 
 // NewClassicClient creates a Paddle Classic 2.0 API client.
@@ -178,11 +186,13 @@ func NewClassicClient(cfg Config) *ClassicClient {
 // Config returns the client's configuration snapshot.
 func (c *ClassicClient) Config() Config { return c.cfg }
 
-// ClearPlansCache empties the in-memory Paddle Classic plans cache.
+// ClearPlansCache empties the in-memory Paddle Classic plans cache and invalidates in-flight refreshes.
 func (c *ClassicClient) ClearPlansCache() {
 	c.plansMu.Lock()
+	c.plansGen++
 	c.cachedPlans = nil
 	c.plansExpires = time.Time{}
+	c.plansInflight = nil
 	c.plansMu.Unlock()
 }
 
@@ -316,6 +326,13 @@ func (c *ClassicClient) GeneratePayLink(ctx context.Context, params map[string]a
 	if err := c.doVendor(ctx, "classic_generate_pay_link", "product/generate_pay_link", params, &out); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(out.URL) == "" {
+		return "", &APIError{
+			Operation: "classic_generate_pay_link",
+			Status:    http.StatusBadGateway,
+			Message:   "paddle: classic_generate_pay_link returned empty pay link URL",
+		}
+	}
 	return out.URL, nil
 }
 
@@ -329,27 +346,105 @@ func (c *ClassicClient) GetPlans(ctx context.Context) ([]ClassicPlan, error) {
 }
 
 // GetCachedPlans returns cached Paddle Classic plans for up to ClassicPlansCacheTTL.
+// Concurrent cache misses are coalesced, returned maps are deep-copied, and empty catalogs are cached.
 func (c *ClassicClient) GetCachedPlans(ctx context.Context) ([]ClassicPlan, error) {
+	if !c.cfg.Enabled {
+		return nil, ErrDisabled
+	}
+
 	now := time.Now()
 	c.plansMu.Lock()
-	if len(c.cachedPlans) > 0 && now.Before(c.plansExpires) {
-		cp := make([]ClassicPlan, len(c.cachedPlans))
-		copy(cp, c.cachedPlans)
+	if !c.plansExpires.IsZero() && now.Before(c.plansExpires) {
+		cp := cloneClassicPlans(c.cachedPlans)
 		c.plansMu.Unlock()
 		return cp, nil
 	}
+	if c.plansInflight != nil && c.plansInflight.gen == c.plansGen {
+		flight := c.plansInflight
+		c.plansMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return nil, flight.err
+			}
+			return cloneClassicPlans(flight.plans), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	flight := &plansFlight{
+		done: make(chan struct{}),
+		gen:  c.plansGen,
+	}
+	c.plansInflight = flight
 	c.plansMu.Unlock()
 
 	fetched, err := c.GetPlans(ctx)
+
+	c.plansMu.Lock()
+	if c.plansInflight == flight {
+		c.plansInflight = nil
+	}
+	if err == nil {
+		flight.plans = cloneClassicPlans(fetched)
+		if c.plansGen == flight.gen {
+			c.cachedPlans = cloneClassicPlans(fetched)
+			c.plansExpires = time.Now().Add(c.plansCacheTTL)
+		}
+	} else {
+		flight.err = err
+	}
+	close(flight.done)
+	c.plansMu.Unlock()
+
 	if err != nil {
 		return nil, err
 	}
-	c.plansMu.Lock()
-	c.cachedPlans = make([]ClassicPlan, len(fetched))
-	copy(c.cachedPlans, fetched)
-	c.plansExpires = time.Now().Add(c.plansCacheTTL)
-	c.plansMu.Unlock()
-	return fetched, nil
+	return cloneClassicPlans(fetched), nil
+}
+
+func cloneClassicPlans(plans []ClassicPlan) []ClassicPlan {
+	if plans == nil {
+		return nil
+	}
+	out := make([]ClassicPlan, len(plans))
+	for i, p := range plans {
+		cp := p
+		cp.InitialPrice = cloneAnyMap(p.InitialPrice)
+		cp.RecurringPrice = cloneAnyMap(p.RecurringPrice)
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAnyVal(v)
+	}
+	return out
+}
+
+func cloneAnyVal(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = cloneAnyVal(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 // GetCheckoutPrices fetches localized checkout prices from the Paddle Classic Checkout API (GET /prices).
@@ -403,6 +498,9 @@ func (c *ClassicClient) ListWebhookAlerts(ctx context.Context, opts ListClassicW
 }
 
 func (c *ClassicClient) doVendor(ctx context.Context, op, path string, params map[string]any, dst any) error {
+	if !c.cfg.Enabled {
+		return ErrDisabled
+	}
 	if c.cfg.VendorID <= 0 || strings.TrimSpace(c.cfg.VendorAuthCode) == "" {
 		return ErrMissingCredentials
 	}
@@ -434,6 +532,9 @@ func (c *ClassicClient) doVendor(ctx context.Context, op, path string, params ma
 }
 
 func (c *ClassicClient) doCheckout(ctx context.Context, op, path string, params map[string]any, dst any) error {
+	if !c.cfg.Enabled {
+		return ErrDisabled
+	}
 	base, err := c.cfg.CheckoutBaseURL()
 	if err != nil {
 		return &APIError{Operation: op, Status: http.StatusInternalServerError, Message: err.Error()}
@@ -480,14 +581,9 @@ func (c *ClassicClient) executeEnvelope(op string, req *http.Request, dst any) e
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := readBoundedAPIResponse(resp.Body, op)
 	if err != nil {
-		return &APIError{
-			Operation: op,
-			Status:    http.StatusBadGateway,
-			Message:   fmt.Sprintf("paddle: %s read body error", op),
-			Err:       err,
-		}
+		return err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -532,8 +628,16 @@ func (c *ClassicClient) executeEnvelope(op string, req *http.Request, dst any) e
 		return apiErr
 	}
 
-	if dst != nil && len(bytes.TrimSpace(env.Response)) > 0 {
-		if err := json.Unmarshal(env.Response, dst); err != nil {
+	if dst != nil {
+		trimmed := bytes.TrimSpace(env.Response)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return &APIError{
+				Operation: op,
+				Status:    http.StatusBadGateway,
+				Message:   fmt.Sprintf("paddle: %s returned empty response payload", op),
+			}
+		}
+		if err := json.Unmarshal(trimmed, dst); err != nil {
 			return fmt.Errorf("paddle: decode %s response: %w", op, err)
 		}
 	}
